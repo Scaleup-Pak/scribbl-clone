@@ -201,8 +201,19 @@ const addGuess = async (gameId, playerId, guess) => {
       isCorrect: guess.toLowerCase().trim() === gameData.currentWord.toLowerCase()
     };
     
-    // If correct guess, award points and potentially end round
+    // Only the first correct guess of a round scores; the transaction keeps
+    // repeated or simultaneous correct guesses from scoring and advancing again.
+    let firstCorrect = false;
     if (guessEntry.isCorrect) {
+      const round = gameData.roundStartTime;
+      const claim = await gameRef.child('roundSolvedBy').transaction((solvedBy) =>
+        solvedBy && solvedBy.round >= round ? undefined : { round, playerId }
+      );
+      firstCorrect = claim.committed;
+    }
+
+    // If first correct guess, award points and end the round
+    if (firstCorrect) {
       const updates = {};
       updates[`players/${playerId}/score`] = (gameData.players[playerId].score || 0) + GAME_CONFIG.GUESS_POINTS;
       updates[`players/${gameData.currentDrawer}/score`] = (gameData.players[gameData.currentDrawer].score || 0) + GAME_CONFIG.DRAWER_POINTS;
@@ -212,7 +223,7 @@ const addGuess = async (gameId, playerId, guess) => {
       // Wait a bit for players to see the correct guess, then move to next round
       setTimeout(async () => {
         try {
-          await nextRound(gameId);
+          await nextRound(gameId, gameData.roundStartTime);
         } catch (error) {
           console.error('Error auto-advancing round:', error);
         }
@@ -229,7 +240,7 @@ const addGuess = async (gameId, playerId, guess) => {
 };
 
 // Next round
-const nextRound = async (gameId) => {
+const nextRound = async (gameId, expectedRoundStartTime) => {
   try {
     const gameRef = db.ref(`games/${gameId}`);
     const gameSnapshot = await gameRef.once('value');
@@ -239,6 +250,13 @@ const nextRound = async (gameId) => {
     }
     
     const gameData = gameSnapshot.val();
+
+    // A delayed advance is stale once its round has already ended (e.g. by the round timer)
+    if (expectedRoundStartTime !== undefined &&
+        (gameData.status !== 'playing' || gameData.roundStartTime !== expectedRoundStartTime)) {
+      return { success: true, skipped: true };
+    }
+
     const playerIds = Object.keys(gameData.players);
     const currentDrawerIndex = playerIds.indexOf(gameData.currentDrawer);
     const nextDrawerIndex = (currentDrawerIndex + 1) % playerIds.length;
